@@ -1,0 +1,44 @@
+@'
+# Python
+__pycache__/
+*.py[cod]
+
+# Local setup and configuration
+.setup_complete
+config.json
+.env
+.env.*
+
+# User documents
+data/input/*
+!data/input/.gitkeep
+
+# Generated data
+data/processed/*
+data/page_images/*
+data/extracted_text/*
+data/originals/*
+
+# Logs and generated output
+logs/*
+!logs/.gitkeep
+output/*
+!output/.gitkeep
+
+# Vector database
+rag_db/*
+!rag_db/.gitkeep
+
+# Generated models
+models/*
+!models/.gitkeep
+
+# Databases and model binaries
+*.sqlite3
+*.db
+*.joblib
+*.pt
+*.pth
+*.onnx
+*.safetensors
+'@ | Set-Content .gitignore

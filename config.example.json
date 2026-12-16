@@ -1,0 +1,35 @@
+{
+    "app_name": "DocuMind AI",
+    "input_dir": "data/input",
+    "training_csv": "data/training/training_data.csv",
+    "output_dir": "output",
+    "model_dir": "models",
+    "review_threshold": 0.55,
+    "ocr": {
+        "enabled": true,
+        "tesseract_cmd": "",
+        "language": "eng",
+        "pdf_dpi": 220,
+        "max_image_dimension": 2600,
+        "psm": 3,
+        "timeout_seconds": 60,
+        "tesseract_threads": 2
+    },
+    "rag": {
+        "enabled": true,
+        "db_dir": "rag_db",
+        "collection_name": "my_documents",
+        "embedding_model": "nomic-embed-text",
+        "chat_model": "qwen3:4b",
+        "chunk_size": 1200,
+        "chunk_overlap": 160,
+        "top_k": 4,
+        "batch_size": 32,
+        "embedding_batch_size": 8,
+        "semantic_fallback_distance": 0.78
+    },
+    "ui": {
+        "theme": "dark"
+    },
+    "auto_classify": false
+}

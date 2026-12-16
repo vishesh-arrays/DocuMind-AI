@@ -1,0 +1,37 @@
+text,label
+"CAPM explains systematic risk and expected returns",Finance
+"Bonds provide periodic interest payments to investors",Finance
+"Stock markets allow investors to trade company shares",Finance
+"Mutual funds pool money from multiple investors",Finance
+"Portfolio diversification can reduce unsystematic risk",Finance
+"Compound interest increases savings over time",Finance
+"Financial markets connect borrowers and lenders",Finance
+"Share valuation estimates the worth of a company",Finance
+"Credit ratings assess the risk of debt instruments",Finance
+"Investment decisions involve risk and return",Finance
+"Banking systems provide loans and deposits",Finance
+"The stock exchange facilitates securities trading",Finance
+"KNN classifies data using nearby observations",Machine Learning
+"Random Forest combines multiple decision trees",Machine Learning
+"Logistic Regression predicts classification probabilities",Machine Learning
+"Machine learning models learn patterns from data",Machine Learning
+"Neural networks contain interconnected artificial neurons",Machine Learning
+"Classification predicts categories from input features",Machine Learning
+"Regression predicts continuous numerical values",Machine Learning
+"Scikit learn provides machine learning algorithms",Machine Learning
+"K means clustering groups similar data points",Machine Learning
+"Decision trees make predictions using decision rules",Machine Learning
+"Training data teaches a model to recognise patterns",Machine Learning
+"A confusion matrix evaluates classification predictions",Machine Learning
+"Python is a popular programming language",Technology
+"HTML structures the content of web pages",Technology
+"CSS controls the appearance of websites",Technology
+"Computer networks connect different devices",Technology
+"Operating systems manage computer hardware",Technology
+"Databases store and organise information",Technology
+"Cybersecurity protects systems from digital threats",Technology
+"Cloud computing provides computing resources online",Technology
+"An API allows software applications to communicate",Technology
+"Software development involves writing and testing code",Technology
+"Processors execute instructions in a computer",Technology
+"Web browsers display websites on the internet",Technology
