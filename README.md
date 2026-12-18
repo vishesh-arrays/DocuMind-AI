@@ -104,3 +104,11 @@ Selectable-text PDF pages can still be indexed when Tesseract is unavailable. Sc
 ### Qwen3 answer generation
 
 The RAG chat request disables Qwen3's separate thinking output when the installed Ollama API supports it, and retries once if no final answer text is returned. Keep the chat model name in `config.json` aligned with the model shown by `ollama list`.
+
+
+## License
+
+Copyright (c) 2026 Vishesh Gupta
+
+This project is licensed under the MIT License.
+See the [LICENSE](LICENSE) file for details.
