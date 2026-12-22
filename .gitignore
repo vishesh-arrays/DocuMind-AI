@@ -1,5 +1,4 @@
-@'
-# Python
+﻿# Python
 __pycache__/
 *.py[cod]
 
@@ -8,6 +7,9 @@ __pycache__/
 config.json
 .env
 .env.*
+
+# Editor settings
+.vscode/
 
 # User documents
 data/input/*
@@ -41,4 +43,3 @@ models/*
 *.pth
 *.onnx
 *.safetensors
-'@ | Set-Content .gitignore

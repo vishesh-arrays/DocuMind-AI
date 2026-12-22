@@ -21,8 +21,8 @@ THEMES = {
     },
     "light": {
         "bg": "#f5f4f1", "panel": "#ffffff", "panel2": "#eeece7",
-        "text": "#292b30", "muted": "#777b83", "accent": "#6688ad",
-        "accent_text": "#ffffff", "green": "#477e64", "border": "#dedbd4",
+        "text": "#292b30", "muted": "#666b73", "accent": "#496987",
+        "accent_text": "#ffffff", "green": "#35664f", "border": "#dedbd4",
         "input": "#ffffff", "fog": "#dce7f0", "footer": "#ebe9e4"
     }
 }
@@ -46,6 +46,7 @@ class DocuMindApp(tk.Tk):
         self.chat_draft = ""
         self.latest_sources = []
         self.active_job_label = None
+        self.job_running = False
         self._style()
         self._build_shell()
         self.show_page("home")
@@ -176,19 +177,29 @@ class DocuMindApp(tk.Tk):
             if not isinstance(child, tk.Canvas):
                 child.destroy()
 
+    @staticmethod
+    def _responsive_wrap(label, event):
+        # Recalculate from the actual widget width instead of relying on a
+        # desktop-sized constant that clips text in narrower windows.
+        label.configure(wraplength=max(220, event.width - 8))
+
     def title_block(self, title, subtitle):
         tk.Label(self.content, text=title, bg=self.c["bg"], fg=self.c["text"],
-                 font=("Segoe UI", 23, "bold")).pack(anchor="w")
-        tk.Label(self.content, text=subtitle, bg=self.c["bg"], fg=self.c["muted"],
-                 font=("Segoe UI", 10), wraplength=780, justify="left").pack(anchor="w", pady=(5, 20))
+                 font=("Segoe UI", 23, "bold")).pack(anchor="w", fill="x")
+        detail = tk.Label(self.content, text=subtitle, bg=self.c["bg"], fg=self.c["muted"],
+                          font=("Segoe UI", 10), justify="left", anchor="w")
+        detail.pack(anchor="w", fill="x", pady=(5, 20))
+        detail.bind("<Configure>", lambda event, widget=detail: self._responsive_wrap(widget, event))
 
     def card(self, parent, title, detail):
         frame = tk.Frame(parent, bg=self.c["panel"], padx=18, pady=15,
                          highlightthickness=1, highlightbackground=self.c["border"])
         tk.Label(frame, text=title, bg=self.c["panel"], fg=self.c["text"],
                  font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        tk.Label(frame, text=detail, bg=self.c["panel"], fg=self.c["muted"],
-                 font=("Segoe UI", 9), justify="left", wraplength=720).pack(anchor="w", pady=(6, 0))
+        detail_label = tk.Label(frame, text=detail, bg=self.c["panel"], fg=self.c["muted"],
+                                font=("Segoe UI", 9), justify="left", anchor="w")
+        detail_label.pack(anchor="w", fill="x", pady=(6, 0))
+        detail_label.bind("<Configure>", lambda event, widget=detail_label: self._responsive_wrap(widget, event))
         return frame
 
     def _section_label(self, parent, text):
@@ -379,7 +390,12 @@ class DocuMindApp(tk.Tk):
                 continue
             target = self.input_dir / source.name
             if target.exists():
-                target = self.input_dir / f"{source.stem}_{source.stat().st_size}{source.suffix}"
+                base = f"{source.stem}_{source.stat().st_size}"
+                target = self.input_dir / f"{base}{source.suffix}"
+                duplicate_number = 2
+                while target.exists():
+                    target = self.input_dir / f"{base}_{duplicate_number}{source.suffix}"
+                    duplicate_number += 1
             try:
                 shutil.copy2(source, target)
                 added.append(target)
@@ -407,6 +423,10 @@ class DocuMindApp(tk.Tk):
             self._file_count_label.config(text=f"{len(files)} supported file(s) in your workspace")
 
     def _run_background(self, label, func, callback):
+        if self.job_running:
+            messagebox.showinfo("Task in progress", "Please wait for the current task to finish before starting another one.")
+            return
+        self.job_running = True
         self.active_job_label = label
         self.set_status(label)
         self.status_label.config(text="● WORKING", fg=self.c["accent"])
@@ -415,19 +435,36 @@ class DocuMindApp(tk.Tk):
                 self.jobs.put(("success", callback, func()))
             except Exception as exc:
                 self.jobs.put(("error", None, exc))
-        threading.Thread(target=worker, daemon=True).start()
+        thread = threading.Thread(
+            target=worker,
+            daemon=True,
+            name="DocuMindWorker",
+        )
+        try:
+            thread.start()
+        except Exception as exc:
+            self.job_running = False
+            self.active_job_label = None
+            self.status_label.config(text="? LOCAL WORKSPACE", fg=self.c["green"])
+            self.set_status(f"Could not start background task: {exc}")
+            messagebox.showerror("DocuMind AI", f"Could not start background task.\n\n{exc}")
 
     def _poll_jobs(self):
         try:
             while True:
                 kind, callback, payload = self.jobs.get_nowait()
                 self.active_job_label = None
+                self.job_running = False
                 self.status_label.config(text="● LOCAL WORKSPACE", fg=self.c["green"])
                 if kind == "error":
                     self.set_status(f"Error: {payload}")
                     messagebox.showerror("DocuMind AI", str(payload))
                 else:
-                    callback(payload)
+                    try:
+                        callback(payload)
+                    except Exception as callback_error:
+                        self.set_status(f"Display error: {callback_error}")
+                        messagebox.showerror("DocuMind AI", f"The task finished, but its result could not be displayed.\n\n{callback_error}")
         except queue.Empty:
             pass
         self.after(120, self._poll_jobs)

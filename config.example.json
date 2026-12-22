@@ -27,6 +27,7 @@
         "batch_size": 32,
         "embedding_batch_size": 8,
         "semantic_fallback_distance": 0.78
+        "remove_stale_sources": false
     },
     "ui": {
         "theme": "dark"

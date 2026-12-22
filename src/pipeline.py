@@ -1,4 +1,4 @@
-from pathlib import Path
+﻿from pathlib import Path
 import csv
 
 from src.ocr_engine import extract_document, SUPPORTED_EXTENSIONS
@@ -51,8 +51,10 @@ def process_files(files=None):
                     classification_status = "no trained model"
 
             output_text = text_dir / f"{path.stem}.txt"
-            if output_text.exists():
-                output_text = text_dir / f"{path.stem}_{index}.txt"
+            suffix_number = 2
+            while output_text.exists():
+                output_text = text_dir / f"{path.stem}_{suffix_number}.txt"
+                suffix_number += 1
             output_text.write_text(text, encoding="utf-8")
             row = {
                 "file": path.name, "status": "success",

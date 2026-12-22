@@ -1,4 +1,4 @@
-# DocuMind AI — Bug Tracker
+# DocuMind AI â€” Bug Tracker
 
 Statuses:
 - CONFIRMED: Reproducible problem.
@@ -13,7 +13,7 @@ Statuses:
 |---|---|---|
 | Irrelevant chunks entering answers | VERIFY | Relevance filtering implemented. |
 | Answers containing reasoning-style output | VERIFY | Qwen output cleanup implemented. |
-| Incomplete generated answers | VERIFY | Validation and retry implemented. |
+| Incomplete generated answers | VERIFY | Ollama length-stop metadata is checked; retry uses a larger output budget; repeated truncation is withheld and reported. Requires Windows/Ollama testing. |
 | Weak source attribution | VERIFY | Dedicated View Sources action added. |
 
 ## OCR

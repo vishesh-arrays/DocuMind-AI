@@ -103,7 +103,7 @@ def embed_batch(texts, model_name):
         return []
     try:
         response = ollama.embed(model=model_name, input=texts)
-        vectors = response.get("embeddings")
+        vectors = response.get("embeddings") if isinstance(response, dict) else getattr(response, "embeddings", None)
         if vectors and len(vectors) == len(texts):
             return vectors
     except (AttributeError, TypeError, KeyError):
@@ -129,13 +129,49 @@ def index_documents():
     full_config = load_config()
     config = full_config["rag"]
     input_dir = project_path(full_config["input_dir"])
+
+    # Never delete indexed data if the input directory is missing.
+    if not input_dir.is_dir():
+        raise FileNotFoundError(
+            f"Input directory does not exist: {input_dir}"
+        )
+
     collection = get_collection()
-    files = sorted(p for p in input_dir.rglob("*") if p.is_file()
-                   and p.suffix.lower() in SUPPORTED
-                   and p.name.lower() not in PLACEHOLDER_NAMES)
+    files = sorted(
+        p for p in input_dir.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in SUPPORTED
+        and p.name.lower() not in PLACEHOLDER_NAMES
+    )
+
+    # Stale-source cleanup is opt-in to protect previously indexed documents.
+    removed_stale = 0
+    if config.get("remove_stale_sources", False):
+        existing = collection.get(include=["metadatas"])
+        existing_sources = {
+            str(item.get("source"))
+            for item in (existing.get("metadatas") or [])
+            if isinstance(item, dict) and item.get("source")
+        }
+
+        current_sources = {
+            str(path.relative_to(input_dir)) for path in files
+        }
+
+        stale_sources = sorted(existing_sources - current_sources)
+        removed_stale = remove_indexed_sources(stale_sources)
     if not files:
-        return {"indexed_files": 0, "chunks": 0,
-                "messages": [f"No supported documents found in {input_dir}"]}
+        messages = [f"No supported documents found in {input_dir}."]
+        if removed_stale:
+            messages.append(
+                f"Removed {removed_stale} stale chunk(s) from deleted source files."
+            )
+        return {
+            "indexed_files": 0,
+            "chunks": 0,
+            "removed_stale_chunks": removed_stale,
+            "messages": messages,
+        }
 
     chunk_size = int(config.get("chunk_size", 1200))
     overlap = int(config.get("chunk_overlap", 160))
@@ -189,8 +225,18 @@ def index_documents():
             logger.exception("RAG indexing failed for %s", path)
             messages.append(f"Could not index {path.name}: {exc}")
 
-    return {"indexed_files": indexed_files, "chunks": total, "messages": messages,
-            "database": str(project_path(config["db_dir"]))}
+    if removed_stale:
+        messages.append(
+            f"Removed {removed_stale} stale chunk(s) from deleted source files."
+        )
+
+    return {
+        "indexed_files": indexed_files,
+        "chunks": total,
+        "removed_stale_chunks": removed_stale,
+        "messages": messages,
+        "database": str(project_path(config["db_dir"]))
+    }
 
 
 def _terms(text):
@@ -285,6 +331,57 @@ def _clean_model_answer(value):
     return answer
 
 
+def _response_field(response, field, default=None):
+    """Read an Ollama response field from either dict or typed-client output."""
+    if isinstance(response, dict):
+        return response.get(field, default)
+    return getattr(response, field, default)
+
+
+def _response_message(response):
+    """Return the message payload across Ollama Python client response types."""
+    message = _response_field(response, "message", {}) or {}
+    if isinstance(message, dict):
+        return str(message.get("content") or ""), str(message.get("thinking") or "").strip()
+    return (str(getattr(message, "content", "") or ""),
+            str(getattr(message, "thinking", "") or "").strip())
+
+
+def _generation_was_truncated(response):
+    """Use Ollama's completion metadata rather than guessing from answer length."""
+    if _response_field(response, "done", True) is False:
+        return True
+    reason = str(_response_field(response, "done_reason", "") or "").strip().lower()
+    return reason in {"length", "max_tokens", "max token", "token_limit"}
+
+
+def _chat_with_retry(model, messages, initial_tokens, retry_tokens):
+    """Generate once, then retry with a larger budget only for empty/truncated output."""
+    def generate(token_budget):
+        options = {"temperature": 0.1, "num_predict": token_budget}
+        try:
+            return ollama.chat(model=model, messages=messages, options=options, think=False)
+        except TypeError:
+            # Compatibility with Ollama clients/models that don't accept `think`.
+            return ollama.chat(model=model, messages=messages, options=options)
+
+    first = generate(initial_tokens)
+    raw, thinking = _response_message(first)
+    answer = _clean_model_answer(raw)
+    if answer and not _generation_was_truncated(first):
+        return answer, thinking, False
+
+    retry = generate(retry_tokens)
+    retry_raw, retry_thinking = _response_message(retry)
+    retry_answer = _clean_model_answer(retry_raw)
+    truncated = _generation_was_truncated(retry)
+    if retry_answer and not truncated:
+        return retry_answer, retry_thinking or thinking, False
+    if retry_answer and truncated:
+        return retry_answer, retry_thinking or thinking, True
+    return "", retry_thinking or thinking, truncated or _generation_was_truncated(first)
+
+
 def answer_question(question, explain=False):
     """Answer from indexed passages; explain mode labels outside knowledge separately."""
     question = str(question).strip()
@@ -368,52 +465,25 @@ def answer_question(question, explain=False):
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": f"RETRIEVED DOCUMENT PASSAGES:\n{context}\n\nQUESTION:\n{question}\n\nReturn the final answer only. Do not output a reasoning trace. Answer briefly and do not add unsupported details."}
     ]
-    chat_options = {"temperature": 0.1, "num_predict": 256}
-
-    # Qwen3 can return its reasoning in a separate `thinking` field while leaving
-    # `content` empty. Explicitly disable thinking when supported by the Ollama API.
-    try:
-        response = ollama.chat(model=config["chat_model"], messages=messages,
-                               options=chat_options, think=False)
-    except TypeError:
-        # Compatibility with older versions of the Ollama Python client.
-        response = ollama.chat(model=config["chat_model"], messages=messages,
-                               options=chat_options)
-
-    message = response.get("message", {}) if isinstance(response, dict) else getattr(response, "message", {})
-    if isinstance(message, dict):
-        raw_answer = str(message.get("content") or "")
-        thinking = str(message.get("thinking") or "").strip()
-    else:
-        raw_answer = str(getattr(message, "content", "") or "")
-        thinking = str(getattr(message, "thinking", "") or "").strip()
-    answer = _clean_model_answer(raw_answer)
-
-    if not answer:
-        # Retry once with a direct, short completion prompt. This helps when a
-        # local model stops after its internal thinking phase.
-        retry_messages = [
-            {"role": "system", "content": "Answer the question using only the supplied passages. Return a concise final answer, not reasoning."},
-            {"role": "user", "content": f"PASSAGES:\n{context}\n\nQUESTION: {question}\n\nFINAL ANSWER:"}
-        ]
-        try:
-            retry = ollama.chat(model=config["chat_model"], messages=retry_messages,
-                                options={"temperature": 0, "num_predict": 256}, think=False)
-        except TypeError:
-            retry = ollama.chat(model=config["chat_model"], messages=retry_messages,
-                                options={"temperature": 0, "num_predict": 256})
-        retry_message = retry.get("message", {}) if isinstance(retry, dict) else getattr(retry, "message", {})
-        if isinstance(retry_message, dict):
-            retry_content = str(retry_message.get("content") or "")
-        else:
-            retry_content = str(getattr(retry_message, "content", "") or "")
-        answer = _clean_model_answer(retry_content)
+    # A larger budget avoids cutting off explanations while keeping ordinary
+    # grounded answers relatively lightweight on lower-memory computers.
+    initial_tokens = 512 if explain else 384
+    retry_tokens = 1024 if explain else 768
+    answer, thinking, still_truncated = _chat_with_retry(
+        config["chat_model"], messages, initial_tokens, retry_tokens
+    )
 
     if not answer:
         detail = " The model returned a thinking trace but no final text." if thinking else ""
         raise RuntimeError(
-            f"Ollama model '{config['chat_model']}' returned no final answer after a retry.{detail} "
-            "Check `ollama list`, update the Ollama app and Python package, then try again."
+            f"Ollama model '{config['chat_model']}' returned no usable final answer after a retry.{detail} "
+            "Try again, or check that the selected Ollama model is responding correctly."
+        )
+    if still_truncated:
+        raise RuntimeError(
+            f"Ollama model '{config['chat_model']}' reached its output limit twice. "
+            "The incomplete answer was withheld rather than shown as complete. "
+            "Try a shorter question or request a shorter explanation."
         )
     return {"answer": answer, "sources": sources,
             "mode": "explain" if explain else "grounded"}
