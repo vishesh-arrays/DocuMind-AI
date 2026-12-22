@@ -1,6 +1,7 @@
 from pathlib import Path
 import hashlib
 import re
+import time
 from collections import Counter
 
 import chromadb
@@ -355,32 +356,69 @@ def _generation_was_truncated(response):
     return reason in {"length", "max_tokens", "max token", "token_limit"}
 
 
+
 def _chat_with_retry(model, messages, initial_tokens, retry_tokens):
     """Generate once, then retry with a larger budget only for empty/truncated output."""
-    def generate(token_budget):
-        options = {"temperature": 0.1, "num_predict": token_budget}
-        try:
-            return ollama.chat(model=model, messages=messages, options=options, think=False)
-        except TypeError:
-            # Compatibility with Ollama clients/models that don't accept `think`.
-            return ollama.chat(model=model, messages=messages, options=options)
 
-    first = generate(initial_tokens)
+    logger = get_logger()
+
+    def generate(token_budget, attempt):
+        options = {"temperature": 0.1, "num_predict": token_budget}
+        start = time.perf_counter()
+
+        try:
+            response = ollama.chat(
+                model=model,
+                messages=messages,
+                options=options,
+                think=False,
+            )
+        except TypeError:
+            response = ollama.chat(
+                model=model,
+                messages=messages,
+                options=options,
+            )
+
+        elapsed = time.perf_counter() - start
+        raw, _ = _response_message(response)
+
+        logger.info(
+            "OLLAMA GENERATION | attempt=%s | budget=%d | "
+            "seconds=%.2f | prompt_tokens=%s | generated_tokens=%s | "
+            "done_reason=%s | response_chars=%d",
+            attempt,
+            token_budget,
+            elapsed,
+            _response_field(response, "prompt_eval_count", "?"),
+            _response_field(response, "eval_count", "?"),
+            _response_field(response, "done_reason", "?"),
+            len(raw),
+        )
+
+        return response
+
+    first = generate(initial_tokens, 1)
     raw, thinking = _response_message(first)
     answer = _clean_model_answer(raw)
+
     if answer and not _generation_was_truncated(first):
         return answer, thinking, False
 
-    retry = generate(retry_tokens)
+    retry = generate(retry_tokens, 2)
     retry_raw, retry_thinking = _response_message(retry)
     retry_answer = _clean_model_answer(retry_raw)
     truncated = _generation_was_truncated(retry)
+
     if retry_answer and not truncated:
         return retry_answer, retry_thinking or thinking, False
+
     if retry_answer and truncated:
         return retry_answer, retry_thinking or thinking, True
-    return "", retry_thinking or thinking, truncated or _generation_was_truncated(first)
 
+    return "", retry_thinking or thinking, (
+        truncated or _generation_was_truncated(first)
+    )
 
 def answer_question(question, explain=False):
     """Answer from indexed passages; explain mode labels outside knowledge separately."""
@@ -388,106 +426,227 @@ def answer_question(question, explain=False):
     if not question:
         raise ValueError("Enter a question first.")
 
+    total_start = time.perf_counter()
+    logger = get_logger()
+
+
     config = load_config()["rag"]
     collection = get_collection()
     count = collection.count()
-    if count == 0:
-        raise RuntimeError("The RAG collection is empty. Add documents and index them first.")
 
-    query_embedding = embed_batch([question], config["embedding_model"])[0]
-    top_k = max(1, int(config.get("top_k", 4)))
-    candidate_k = min(count, max(top_k * 4, 12))
-    result = collection.query(query_embeddings=[query_embedding], n_results=candidate_k,
-                              include=["documents", "metadatas", "distances"])
-    docs = result.get("documents", [[]])[0]
-    metas = result.get("metadatas", [[]])[0]
-    distances = result.get("distances", [[]])[0]
-    if not docs:
-        return {"answer": "I couldn't retrieve any passages from the indexed documents.",
-                "sources": [], "mode": "explain" if explain else "grounded"}
+    top_k = max(1, int(config.get("top_k", 3)))
+
+    docs, metas, distances = [], [], []
+    candidate_k = 0
+    embedding_ms = retrieval_ms = ranking_ms = 0.0
+
+    # 1. Retrieve passages only when the collection contains documents.
+    if count > 0:
+        embedding_start = time.perf_counter()
+        query_embedding = embed_batch(
+            [question], config["embedding_model"]
+        )[0]
+        embedding_ms = (time.perf_counter() - embedding_start) * 1000
+
+        candidate_k = min(count, max(top_k * 4, 12))
+
+        retrieval_start = time.perf_counter()
+        result = collection.query(
+            query_embeddings=[query_embedding],
+            n_results=candidate_k,
+            include=["documents", "metadatas", "distances"],
+        )
+        retrieval_ms = (time.perf_counter() - retrieval_start) * 1000
+
+        docs = result.get("documents", [[]])[0] or []
+        metas = result.get("metadatas", [[]])[0] or []
+        distances = result.get("distances", [[]])[0] or []
+
+    # 2. Rank and filter relevant passages.
+    ranking_start = time.perf_counter()
 
     ranked = _hybrid_rank(
-        question, docs, distances,
-        semantic_fallback_distance=float(config.get("semantic_fallback_distance", 0.78)),
-    )[:top_k]
-    if not ranked:
-        return {
-            "answer": "I couldn't find enough information about this in the indexed documents.",
-            "sources": [], "mode": "explain" if explain else "grounded",
-        }
+        question,
+        docs,
+        distances,
+        semantic_fallback_distance=float(
+            config.get("semantic_fallback_distance", 0.78)
+        ),
+    )[:top_k] if docs else []
+
+    ranking_ms = (time.perf_counter() - ranking_start) * 1000
+
+    # Empty or irrelevant retrieval is handled by general-knowledge mode.
+    has_evidence = bool(ranked)
+
+
+
+    # 4. Context and source preparation
+    context_start = time.perf_counter()
     context_parts, sources = [], []
+
     for _, idx, lexical_score in ranked:
         doc, metadata, distance = docs[idx], metas[idx], distances[idx]
         source = metadata.get("source", "unknown")
         chunk = metadata.get("chunk", "?")
         page = metadata.get("page")
-        citation = f"{source} · chunk {chunk}" + (f" · page {page}" if page else "")
+
+        citation = f"{source} · chunk {chunk}"
+        if page:
+            citation += f" · page {page}"
+
         context_parts.append(f"[{citation}]\n{doc}")
-        sources.append({"source": source, "chunk": chunk, "page": page,
-                        "text": doc, "excerpt": _source_excerpt(question, doc),
-                        "distance": float(distance),
-                        "lexical_matches": int(lexical_score)})
+        sources.append({
+            "source": source,
+            "chunk": chunk,
+            "page": page,
+            "text": doc,
+            "excerpt": _source_excerpt(question, doc),
+            "distance": float(distance),
+            "lexical_matches": int(lexical_score),
+        })
 
     context = "\n\n".join(context_parts)
+    context_ms = (time.perf_counter() - context_start) * 1000
+
+
+    
     if explain:
-        system_prompt = (
-            "You are DocuMind AI. The user explicitly requested an explanation. "
-            "Be focused: answer only the exact question, not the entire topic or document. "
-            "Use at most 3 short sentences in each section, unless the user explicitly asks "
-            "for a detailed explanation. Do not add background, history, features, benefits, "
-            "or examples unless they are needed to answer the question. "
-            "Use exactly two clearly labelled sections:\n"
-            "1. DOCUMENT-BASED EXPLANATION: use ONLY the supplied passages and attach "
-            "citations in the form [filename · chunk N] to supported claims. "
-            "2. EXTRA GENERAL CONTEXT (NOT FROM THE DOCUMENTS): add at most 1 short "
-            "sentence of general background only if it genuinely helps. Clearly label it. "
-            "Never imply outside context came from the documents. If the passages do not "
-            "answer something, say so instead of guessing."
-        )
+        if has_evidence:
+            system_prompt = (
+                "You are DocuMind AI. Give a focused explanation of "
+                "the exact question. Return only the document-based "
+                "explanation content, without headings. Use only the "
+                "supplied relevant passages and cite supported claims "
+                "as [filename · chunk N]. If the passages do not cover "
+                "something, say so. Do not add general knowledge. "
+                "Be concise."
+            )
+        else:
+            system_prompt = (
+                "You are DocuMind AI. No relevant indexed document "
+                "passages were found. Return only a concise general "
+                "knowledge answer without headings. Never imply that "
+                "your answer came from indexed documents."
+            )
     else:
-        system_prompt = (
-            "You are DocuMind AI, a concise document-question-answering assistant. "
-            "Answer ONLY what the user asked. Do not tell the whole story, summarize the "
-            "whole document, or add related facts just because they appear in the passages. "
-            "For a narrow factual question, answer in ONE short sentence. For a broad "
-            "'tell me about' question, use at most 2-3 short sentences. If the user asks "
-            "for a list, provide only the requested items. Do not add introductions, "
-            "conclusions, unsolicited advice, history, features, benefits, or examples. "
-            "Use ONLY the supplied document passages; do not use outside knowledge, "
-            "assumptions, or memory. Every factual claim must be directly supported by "
-            "a supplied passage and followed by a citation in the form [filename · chunk N]. "
-            "Do not infer missing details or invent facts. If the passages do not contain "
-            "the answer, say exactly: 'I couldn't find enough information about this in "
-            "the indexed documents.' Return only the answer, without explaining your process."
-        )
+        if has_evidence:
+            system_prompt = (
+                "You are DocuMind AI, a concise hybrid assistant. "
+                "Answer only what the user asked. Use relevant supplied "
+                "document passages for supported claims and cite them "
+                "as [filename · chunk N]. If the passages do not fully "
+                "answer the question, supplement with general knowledge "
+                "and clearly label it 'General context (not from the "
+                "indexed documents)'. Never invent document evidence. "
+                "Do not add unnecessary background or examples. "
+                "Keep narrow answers to one or two short sentences."
+            )
+        else:
+            system_prompt = (
+                "You are DocuMind AI. No relevant indexed document "
+                "passages were found. You MUST begin your answer with: "
+                "'General knowledge (not from the indexed documents):' "
+                "Then answer the question accurately in one or two "
+                "short sentences. Never imply that the answer came "
+                "from indexed documents."
+            )
+
+
 
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": f"RETRIEVED DOCUMENT PASSAGES:\n{context}\n\nQUESTION:\n{question}\n\nReturn the final answer only. Do not output a reasoning trace. Answer briefly and do not add unsupported details."}
+        {
+            "role": "user",
+            "content": (
+                f"RETRIEVED DOCUMENT PASSAGES:\n{context}\n\n"
+                f"QUESTION:\n{question}\n\n"
+                "Return the final answer only. Do not output a reasoning trace. "
+                "Answer briefly and do not add unsupported details."
+            ),
+        },
     ]
-    # A larger budget avoids cutting off explanations while keeping ordinary
-    # grounded answers relatively lightweight on lower-memory computers.
+
     initial_tokens = 512 if explain else 384
     retry_tokens = 1024 if explain else 768
+
+    # 5. Ollama generation
+    generation_start = time.perf_counter()
     answer, thinking, still_truncated = _chat_with_retry(
-        config["chat_model"], messages, initial_tokens, retry_tokens
+        config["chat_model"],
+        messages,
+        initial_tokens,
+        retry_tokens,
     )
+    generation_ms = (time.perf_counter() - generation_start) * 1000
 
     if not answer:
-        detail = " The model returned a thinking trace but no final text." if thinking else ""
-        raise RuntimeError(
-            f"Ollama model '{config['chat_model']}' returned no usable final answer after a retry.{detail} "
-            "Try again, or check that the selected Ollama model is responding correctly."
+        detail = (
+            " The model returned a thinking trace but no final text."
+            if thinking else ""
         )
+        raise RuntimeError(
+            f"Ollama model '{config['chat_model']}' returned no usable final answer "
+            f"after a retry.{detail} Try again, or check that the selected Ollama "
+            "model is responding correctly."
+        )
+
     if still_truncated:
         raise RuntimeError(
             f"Ollama model '{config['chat_model']}' reached its output limit twice. "
             "The incomplete answer was withheld rather than shown as complete. "
             "Try a shorter question or request a shorter explanation."
         )
-    return {"answer": answer, "sources": sources,
-            "mode": "explain" if explain else "grounded"}
 
+        # Enforce reliable source labeling and Explain-mode structure.
+    if explain:
+        if has_evidence:
+            answer = (
+                "DOCUMENT-BASED EXPLANATION\n"
+                + answer.strip()
+                + "\n\n"
+                "EXTRA GENERAL CONTEXT (NOT FROM THE DOCUMENTS)\n"
+                "No additional general context was added."
+            )
+        else:
+            answer = (
+                "DOCUMENT-BASED EXPLANATION\n"
+                "The indexed documents do not contain relevant "
+                "information about this question.\n\n"
+                "EXTRA GENERAL CONTEXT (NOT FROM THE DOCUMENTS)\n"
+                + answer.strip()
+            )
+
+    elif not has_evidence:
+        answer = (
+            "General knowledge (not from the indexed documents): "
+            + answer.strip()
+        )
+    # 6. Total timing and performance log
+    total_ms = (time.perf_counter() - total_start) * 1000
+
+    logger.info(
+        "RAG PERFORMANCE | model=%s | mode=%s | candidates=%d | retrieved=%d | "
+        "selected=%d | embedding=%.1fms | retrieval=%.1fms | ranking=%.1fms | "
+        "context=%.1fms | generation=%.1fms | total=%.1fms",
+        config["chat_model"],
+        "explain" if explain else "grounded",
+        candidate_k,
+        len(docs),
+        len(ranked),
+        embedding_ms,
+        retrieval_ms,
+        ranking_ms,
+        context_ms,
+        generation_ms,
+        total_ms,
+    )
+
+    return {
+        "answer": answer,
+        "sources": sources,
+        "mode": "explain" if explain else "grounded",
+    }
 
 def chat_loop():
     print("\nDocuMind RAG assistant - type 'exit' to return.")

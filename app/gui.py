@@ -317,7 +317,7 @@ class DocuMindApp(tk.Tk):
         self._button(entry_row, "Send", lambda: self.ask_question(False), True).pack(side="right", padx=(6, 0))
         self._button(entry_row, "Explain", lambda: self.ask_question(True)).pack(side="right")
         if not self.chat_messages:
-            self.chat_append("DOCUMIND", "Add documents and select Index / update knowledge before asking questions. Standard answers use only retrieved document evidence. The Explain action separates document-based explanation from extra general context.")
+            self.chat_append("DOCUMIND", "Add documents and select Index / update knowledge before asking questions. Answers prioritize relevant document evidence and clearly label general knowledge when no relevant passages are found. Explain separates document-based explanation from extra general context.")
         else:
             self._render_chat_history()
 

@@ -59,7 +59,7 @@ class RagCoreTests(unittest.TestCase):
                     "chunk_overlap": 160,
                     "embedding_batch_size": 8,
                     "embedding_model": "test-embed",
-		    "remove_stale_sources": True,
+                    "remove_stale_sources": True,
                 }
             }
 
@@ -79,9 +79,7 @@ class RagCoreTests(unittest.TestCase):
 
     def test_missing_input_directory_does_not_delete_data(self):
         with tempfile.TemporaryDirectory() as folder:
-            collection = types.SimpleNamespace(
-                deleted=False
-            )
+            collection = types.SimpleNamespace(deleted=False)
 
             config = {
                 "input_dir": "missing/input",
@@ -104,6 +102,105 @@ class RagCoreTests(unittest.TestCase):
                     rag_engine.index_documents()
 
             self.assertFalse(collection.deleted)
+
+    # ---------------- HYBRID RAG TESTS ----------------
+
+    def _run_answer_question(self, explain=False, with_evidence=False):
+        collection = types.SimpleNamespace()
+
+        if with_evidence:
+            collection.count = lambda: 1
+            collection.query = lambda **kwargs: {
+                "documents": [[
+                    "Aggression is behavior intended to harm others."
+                ]],
+                "metadatas": [[{
+                    "source": "notes.pdf",
+                    "chunk": 1,
+                    "page": 2,
+                }]],
+                "distances": [[0.2]],
+            }
+        else:
+            collection.count = lambda: 0
+
+        config = {
+            "rag": {
+                "chat_model": "test-model",
+                "embedding_model": "test-embed",
+                "top_k": 3,
+                "semantic_fallback_distance": 0.78,
+            }
+        }
+
+        with patch.object(
+            rag_engine, "load_config", return_value=config
+        ), patch.object(
+            rag_engine, "get_collection", return_value=collection
+        ), patch.object(
+            rag_engine, "embed_batch", return_value=[[0.1, 0.2]]
+        ), patch.object(
+            rag_engine, "_chat_with_retry",
+            return_value=("Test answer.", "", False)
+        ), patch.object(
+            rag_engine, "get_logger"
+        ):
+            return rag_engine.answer_question(
+                "What is aggression?" if with_evidence
+                else "What is the chemical symbol for gold?",
+                explain=explain,
+            )
+
+    def test_relevant_evidence_returns_sources(self):
+        result = self._run_answer_question(with_evidence=True)
+
+        self.assertEqual(len(result["sources"]), 1)
+        self.assertEqual(result["sources"][0]["source"], "notes.pdf")
+        self.assertIn("Test answer.", result["answer"])
+
+    def test_no_evidence_uses_general_knowledge_label(self):
+        result = self._run_answer_question()
+
+        self.assertEqual(result["sources"], [])
+        self.assertTrue(
+            result["answer"].startswith(
+                "General knowledge (not from the indexed documents):"
+            )
+        )
+
+    def test_explain_with_evidence_has_both_sections(self):
+        result = self._run_answer_question(
+            explain=True, with_evidence=True
+        )
+
+        self.assertIn("DOCUMENT-BASED EXPLANATION", result["answer"])
+        self.assertIn(
+            "EXTRA GENERAL CONTEXT (NOT FROM THE DOCUMENTS)",
+            result["answer"],
+        )
+        self.assertEqual(len(result["sources"]), 1)
+
+    def test_explain_without_evidence_has_both_sections(self):
+        result = self._run_answer_question(explain=True)
+
+        self.assertIn("DOCUMENT-BASED EXPLANATION", result["answer"])
+        self.assertIn(
+            "The indexed documents do not contain relevant information",
+            result["answer"],
+        )
+        self.assertIn(
+            "EXTRA GENERAL CONTEXT (NOT FROM THE DOCUMENTS)",
+            result["answer"],
+        )
+        self.assertEqual(result["sources"], [])
+
+    def test_empty_collection_does_not_call_embedding(self):
+        with patch.object(
+            rag_engine, "embed_batch"
+        ) as embed:
+            self._run_answer_question()
+
+        embed.assert_not_called()
 
 
 if __name__ == "__main__":
